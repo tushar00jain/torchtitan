@@ -13,13 +13,18 @@ See ``MODEL_STATE_DICT_DELTA_TRANSPORT.md``.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Iterator
+import math
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 import torch
 
+from torchtitan.rl.transport._double_buffered_reader import (
+    DoubleBufferedReader,
+    RemoteRead,
+)
 from torchtitan.rl.transport.model_state_dict import (
     local_tensor,
     ModelStateDictTransport,
@@ -636,13 +641,235 @@ class _GeneratorDelta:
             self._executor.shutdown()
 
 
+class _GpuGeneratorDelta:
+    """A generator rank's delta sync for ``gpu_fetch``: reads the records of its
+    pieces during the load, one load group at a time, through two GPU staging
+    buffers, and decodes them on the GPU.
+
+    Args:
+        transport: The generator rank's transport, connected to every source.
+        reads: The rank's planned reads (``ModelStateDictTransport._read_plan``).
+        sources: Every trainer rank's ``register_trainer_source`` result.
+        load_groups: The keys of each ``read_into`` call of a load.
+        rank: This rank within its generator.
+        staging_nbytes: ``ModelStateDictTransport.Config.gpu_staging_nbytes``.
+        timeout_s: The timeout of a read of the given bytes.
+    """
+
+    def __init__(
+        self,
+        transport: Any,
+        reads: list[Read],
+        sources: list[DeltaTrainerSource],
+        load_groups: list[dict[str, TensorShard]],
+        *,
+        rank: int,
+        record_codec: DeltaRecordCodec,
+        staging_nbytes: int,
+        timeout_s: Callable[[int], float],
+    ) -> None:
+        self._transport = transport
+        self._record_codec = record_codec
+        self._staging_nbytes = staging_nbytes
+        self._timeout_s = timeout_s
+        self.headers = _DeltaHeaders(transport, reads, sources, rank=rank)
+        self._key_groups: dict[str, int] = {}
+        for i, group in enumerate(load_groups):
+            for key in group:
+                if key in self._key_groups:
+                    raise ValueError(f"{key}: appears multiple times in load_groups")
+                self._key_groups[key] = i
+        missing = {read.key for read in reads} - self._key_groups.keys()
+        if missing:
+            raise ValueError(f"load_groups is missing read keys: {sorted(missing)[:5]}")
+        self._num_groups = len(load_groups)
+        # The current load's record reader and, per load group, each changed
+        # piece's read and record size; None while the load reads the push whole.
+        self.planned: tuple[
+            DoubleBufferedReader, list[tuple[Read, int, int, int, int]]
+        ] | None = None
+        # The decoded batch of the load group being loaded.
+        self._pending: dict[int, DeltaRecordCodec.Batch] = {}
+        # The push the GPU weights hold, or are loading; None before the first
+        # load.
+        self.prefetched_push: int | None = None
+        # Set when a load fails partway: the weights may hold part of a push, and
+        # RDMA may still write into the failed reader's staging buffers.
+        self.load_failed = False
+
+    def check_ready_to_read(self) -> None:
+        if self.load_failed:
+            raise RuntimeError("previous delta load failed; restart weight sync")
+
+    def plan_pull(
+        self, headers: list[_DeltaHeader]
+    ) -> tuple[DoubleBufferedReader, list[tuple[Read, int, int, int, int]]] | None:
+        """Plan this push's record reads from the headers this rank just read.
+
+        Returns (reader, records): one read per run of records of one load group
+        adjacent in a trainer's delta buffer, through the two GPU staging buffers
+        in load order, and each record's piece with its load group and its bytes
+        in that group's buffer, to decode once the group's reads land. Returns
+        None to read the push whole: a header says so, or the weights don't hold
+        the preceding push.
+
+        E.g. from trainer rank 0, this rank reads pieces at staging bytes 0 and 16
+        (``plan.records``), both in load group 3, whose buffer has no records
+        before them. Trainer rank 0's header says both changed::
+
+            header.records:  {0: DeltaRecord(offset=300, nbytes=17, num_changes=4),
+                              16: DeltaRecord(offset=317, nbytes=33, num_changes=8)}
+            reads:           [RemoteRead(delta buffer[300 : 350], group 3 [0 : 50])]
+                             # adjacent in the delta buffer: one read
+            records:         [(Read for byte 0, 3, 0, 17, 4),
+                              (Read for byte 16, 3, 17, 33, 8)]
+
+        A run never spans two load groups, so each ``read_into`` waits only for
+        its own group's records.
+        """
+        push, changes = self.headers.changed(headers)
+        if changes is None or self.prefetched_push != push - 1:
+            return None
+        # Each RDMA read as (load group, destination: bytes of the group's GPU
+        # buffer, source: bytes of the trainer rank's delta buffer).
+        reads = []
+        # Per record, for decode: its piece's Read, its load group, its bytes in the
+        # group's buffer, and its number of changes.
+        records = []
+        # Where each load group's next record goes in its buffer.
+        receive_offsets = [0] * self._num_groups
+        for plan, needed in zip(self.headers.plans, changes, strict=True):
+            # [load group, delta buffer offset, receive buffer offset, bytes] of
+            # each run of adjacent records of one load group: one RDMA read.
+            runs: list[list[int]] = []
+            for read, delta_record in needed:
+                group = self._key_groups[read.key]
+                receive_offset = receive_offsets[group]
+                # A record of the last run's load group that starts where the run
+                # ends in the delta buffer extends that run; otherwise it starts a
+                # new run. A load group's records are placed back to back in its
+                # buffer, so a run is contiguous there too.
+                if (
+                    runs
+                    and runs[-1][0] == group
+                    and runs[-1][1] + runs[-1][3] == delta_record.offset
+                ):
+                    runs[-1][3] += delta_record.nbytes
+                else:
+                    runs.append(
+                        [
+                            group,
+                            delta_record.offset,
+                            receive_offset,
+                            delta_record.nbytes,
+                        ]
+                    )
+                records.append(
+                    (
+                        read,
+                        group,
+                        receive_offset,
+                        delta_record.nbytes,
+                        delta_record.num_changes,
+                    )
+                )
+                receive_offsets[group] += delta_record.nbytes
+            reads += [
+                (
+                    group,
+                    RemoteRead(
+                        remote=plan.delta_buffer.slice(delta_offset, nbytes),
+                        nbytes=nbytes,
+                        row_nbytes=1,
+                        key=str(group),
+                        index=(slice(receive_offset, receive_offset + nbytes),),
+                    ),
+                )
+                for group, delta_offset, receive_offset, nbytes in runs
+            ]
+        # The staging buffers read in load order, one load group per ``read_into``.
+        reads.sort(key=lambda group_read: group_read[0])
+        reader = DoubleBufferedReader(
+            self._transport,
+            [remote_read for _, remote_read in reads],
+            buffer_nbytes=self._staging_nbytes,
+            timeout_s=self._timeout_s,
+        )
+        return reader, records
+
+    def decode(self, records: list[_RecordRead]) -> dict[int, DeltaRecordCodec.Batch]:
+        """Prepare the read records by load group, on their device."""
+        return self._record_codec.decode(
+            (
+                (
+                    self._key_groups[read.key],
+                    read.key,
+                    read.local_byte_offset,
+                    payload,
+                    num_changes,
+                )
+                for read, payload, num_changes in records
+            ),
+            executor=None,
+            allocate=torch.empty,
+        )
+
+    def set_planned(
+        self,
+        planned: tuple[DoubleBufferedReader, list[tuple[Read, int, int, int, int]]]
+        | None,
+    ) -> None:
+        self.planned = planned
+
+    def set_pending(self, batches: dict[int, DeltaRecordCodec.Batch]) -> None:
+        self._pending = batches
+
+    def group_for_load(
+        self, keys: Iterable[str]
+    ) -> tuple[int, DeltaRecordCodec.Batch] | None:
+        """Find the batch for this load and validate its keys before applying it."""
+        if not self._pending:
+            return None
+        keys = set(keys)
+        group_ids = {self._key_groups.get(key) for key in keys}
+        if len(group_ids) > 1:
+            raise RuntimeError("weight load mixes keys from different load groups")
+        group_id = next(iter(group_ids), None)
+        if group_id is None or group_id not in self._pending:
+            return None
+        group = self._pending[group_id]
+        if not keys.issuperset(group.keys):
+            raise RuntimeError("weight load omits changed keys in its load group")
+        return group_id, group
+
+    def finish_group_load(self, group_id: int) -> None:
+        """Drop the batch of a loaded group."""
+        del self._pending[group_id]
+
+
 class ModelStateDictDeltaTransport(ModelStateDictTransport):
-    """Transfer sparse changes between consecutive full CPU-prefetched states.
+    """Transfer sparse changes between consecutive full states.
 
     The controller pulls and loads every push on every generator, in order,
-    before the trainer overwrites its staging buffers. A generator whose prefetch
-    buffers do not hold the preceding push (the header's push index) reads the
-    push whole.
+    before the trainer overwrites its staging buffers. A generator whose weights
+    do not hold the preceding push (the header's push index) reads the push whole.
+
+    With ``cpu_prefetch``, ``read`` reads and decodes the records into a CPU
+    receive buffer during generation, ``copy_prefetched_`` applies them to the
+    weights a load copies from the prefetch buffers, and CPU threads then apply
+    them to the prefetch buffers.
+
+    With ``gpu_fetch``, each ``read_into`` reads one load group's records through
+    two GPU staging buffers, decodes them on the GPU (``DeviceSparseXorDecoder``),
+    and XORs them into the group's shards, which hold the preceding push: the
+    loader refills each sharded parameter from its unsharded weight. So there is
+    no CPU snapshot, and the generator sizes no buffer by the changed-word limit
+    (the trainer's limit still sends a denser push whole). E.g. a load of groups
+    0-2 whose records fill three staging buffers::
+
+        RDMA read    | headers | records of g0, g1 | records of g2 |
+        decode + XOR                     | g0 | g1 |               | g2 |
+        all-gather                            | g0 | g1 |               | g2 |
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -678,6 +905,7 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         )
         self._trainer_delta: _TrainerDelta | None = None
         self._generator_delta: _GeneratorDelta | None = None
+        self._gpu_generator_delta: _GpuGeneratorDelta | None = None
 
     def register_trainer_source(
         self,
@@ -884,3 +1112,139 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         super().copy_prefetched_(unchanged)
         delta.finish_group_load(group_id)
         return state_dict.keys()
+
+    def connect_generator_gpu(
+        self,
+        load_groups: list[dict[str, TensorShard]],
+        *,
+        sources: list[TrainerSource],
+        rank: int,
+        generator_index: int,
+    ) -> None:
+        """Plan the whole reads (``ModelStateDictTransport.connect_generator_gpu``),
+        then this rank's header and pieces in each trainer rank's delta buffer.
+
+        Raises:
+            ValueError: if the trainer does not use delta sync.
+        """
+        if not all(isinstance(source, DeltaTrainerSource) for source in sources):
+            raise ValueError("delta sync, but the trainer stages no deltas")
+        super().connect_generator_gpu(
+            load_groups, sources=sources, rank=rank, generator_index=generator_index
+        )
+        self._gpu_generator_delta = _GpuGeneratorDelta(
+            self._transport,
+            self._read_plan,
+            sources,
+            load_groups,
+            rank=rank,
+            record_codec=self._record_codec,
+            staging_nbytes=self._gpu_staging_nbytes,
+            timeout_s=self._read_timeout_s,
+        )
+
+    def read_into(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
+        """Read one load group's tensors from the trainer, applying the changes of
+        a delta pull to them in place. Returns its keys.
+
+        The group's shards hold the preceding push: the loader refills them from
+        the unsharded weights. Loads must fetch the groups in load order; the
+        first group of a load reads this rank's header from every trainer rank.
+        """
+        delta = self._gpu_generator_delta
+        assert delta is not None, "connect_generator_gpu must be called first"
+        delta.check_ready_to_read()
+        group_id = self._gpu_next_group
+        if group_id == 0:
+            self._transport.read_batch(
+                delta.headers.header_reads(),
+                async_op=True,
+                timeout=self._read_timeout_s(delta.headers.header_nbytes),
+            ).wait()
+            headers = delta.headers.decode_headers()
+            delta.set_planned(delta.plan_pull(headers))
+            delta.prefetched_push = headers[0].push
+        try:
+            planned = delta.planned
+            if planned is None:
+                keys = super().read_into(state_dict)
+            else:
+                # A group fetched out of order would get another group's changes.
+                assert (
+                    state_dict.keys() == self._gpu_load_groups[group_id].keys()
+                ), f"read_into expected load group {group_id}"
+                # Read this group's records into a buffer on the GPU, and decode them
+                # there.
+                reader, records = planned
+                batches = {}
+                group_records = [
+                    (read, receive_offset, nbytes, num_changes)
+                    for read, group, receive_offset, nbytes, num_changes in records
+                    if group == group_id
+                ]
+                if group_records:
+                    _, receive_offset, nbytes, _ = group_records[-1]
+                    buffer = torch.empty(
+                        receive_offset + nbytes,
+                        dtype=torch.uint8,
+                        device=local_tensor(next(iter(state_dict.values()))).device,
+                    )
+                    reader.read({str(group_id): buffer})
+                    batches = delta.decode(
+                        [
+                            (
+                                read,
+                                buffer[receive_offset : receive_offset + nbytes],
+                                num_changes,
+                            )
+                            for read, receive_offset, nbytes, num_changes in group_records
+                        ]
+                    )
+                delta.set_pending(batches)
+                entry = delta.group_for_load(state_dict)
+                if entry is not None:
+                    group_id, group = entry
+                    device = local_tensor(state_dict[next(iter(group.keys))]).device
+                    apply_ = group.on_device(device)
+                    with torch.no_grad():
+                        for key, tensor in state_dict.items():
+                            # The shards of keys without changes hold the preceding push.
+                            if key not in group.keys:
+                                continue
+                            local = local_tensor(tensor)
+                            pieces = self._gpu_packed.get(key)
+                            if pieces is None:
+                                # The shard has the staged layout: update in place.
+                                apply_(key, local)
+                                continue
+                            # Packed: update a contiguous copy with the pieces back to
+                            # back, as staged, then unpack it.
+                            source = torch.empty(
+                                local.numel(), dtype=local.dtype, device=device
+                            )
+                            for read in pieces:
+                                offset = read.local_byte_offset // local.element_size()
+                                source[offset : offset + math.prod(read.shape)].view(
+                                    read.shape
+                                ).copy_(local[read.index])
+                            apply_(key, source)
+                            for read in pieces:
+                                offset = read.local_byte_offset // local.element_size()
+                                local[read.index].copy_(
+                                    source[
+                                        offset : offset + math.prod(read.shape)
+                                    ].view(read.shape),
+                                    non_blocking=True,
+                                )
+                    delta.finish_group_load(group_id)
+                self._gpu_next_group = (self._gpu_next_group + 1) % len(
+                    self._gpu_load_groups
+                )
+                keys = state_dict.keys()
+        except BaseException:
+            # Refuse later loads, as the CPU path does after a failed write-back.
+            # The failed reader stays in ``planned``, so its staging buffers stay
+            # alive.
+            delta.load_failed = True
+            raise
+        return keys
