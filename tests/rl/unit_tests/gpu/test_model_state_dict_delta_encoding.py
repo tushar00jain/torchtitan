@@ -12,7 +12,10 @@ import torch
 
 from torchtitan.rl.transport import model_state_dict_delta_encoding as encoding
 from torchtitan.rl.transport.model_state_dict import StagingCopy
-from torchtitan.rl.transport.model_state_dict_delta_encoding import SparseXorRecordCodec
+from torchtitan.rl.transport.model_state_dict_delta_encoding import (
+    DeviceSparseXorDecoder,
+    SparseXorRecordCodec,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -74,3 +77,31 @@ def test_sparse_xor_round_trip_on_cuda_side_stream(monkeypatch):
             torch.testing.assert_close(words.cuda(), training, rtol=0, atol=0)
             batches[0].on_device(previous.device)("w", previous)
             torch.testing.assert_close(previous, training, rtol=0, atol=0)
+
+
+def test_device_sparse_xor_decodes_on_cuda_without_host_sync():
+    """Records in device memory decode and apply there with no host sync."""
+    generator = torch.Generator().manual_seed(0)
+    previous = torch.randint(-(1 << 15), 1 << 15, (300000,), dtype=torch.int16)
+    changed = previous.clone()
+    records = []
+    for word_offset, num_words, num_changes in [(0, 1000, 9), (1000, 299000, 7)]:
+        positions = torch.randperm(num_words, generator=generator)[:num_changes]
+        positions = positions.sort().values
+        xors = torch.randint(1, 1 << 15, (num_changes,), generator=generator)
+        xors = xors.to(torch.int16)
+        changed[word_offset + positions] ^= xors
+        record = encoding._encode_record([positions.numpy()], [xors.numpy()])
+        records.append(
+            (0, "w", 2 * word_offset, torch.from_numpy(record).cuda(), num_changes)
+        )
+    weights = previous.cuda()
+    codec = SparseXorRecordCodec.Config(decoder=DeviceSparseXorDecoder.Config()).build()
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        batch = codec.decode(records, executor=None, allocate=torch.empty)[0]
+        batch.on_device(weights.device)("w", weights)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.testing.assert_close(weights.cpu(), changed, rtol=0, atol=0)
