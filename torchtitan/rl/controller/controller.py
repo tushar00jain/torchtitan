@@ -143,6 +143,10 @@ from torchtitan.rl.trainer.training_batch_builder import (
     TrainingBatchBuilder,
 )
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
+from torchtitan.rl.transport.model_state_dict_delta_encoding import (
+    DeviceSparseXorDecoder,
+    SparseXorRecordCodec,
+)
 from torchtitan.rl.transport.model_state_dict_delta_transport import (
     ModelStateDictDeltaTransport,
 )
@@ -482,14 +486,33 @@ class Controller(Configurable):
                     f"rollouter.rollouts_per_worker ({rollouts_per_worker}). Please raise "
                     "rollouter.rollouts_per_worker or lower async_loop.num_samples_per_prompt."
                 )
-            if (
-                isinstance(
-                    self.model_state_dict_transport, ModelStateDictDeltaTransport.Config
-                )
-                and self.generator.model_state_dict_load_mode != "cpu_prefetch"
-            ):
+            # TODO: make the load mode one config, an ABC whose instance (CPU
+            # prefetch, GPU fetch, or GPU fetch with delta sync) also picks the
+            # transport and its decoder, so they cannot disagree. Until then, check
+            # that the transport and the decoder match the load mode.
+            transport = self.model_state_dict_transport
+            load_mode = self.generator.model_state_dict_load_mode
+            if isinstance(transport, ModelStateDictDeltaTransport.Config):
+                codec = transport.record_codec
+                decodes_on_device = isinstance(
+                    codec, SparseXorRecordCodec.Config
+                ) and isinstance(codec.decoder, DeviceSparseXorDecoder.Config)
+                gpu_fetch_delta = load_mode == "gpu_fetch_delta"
+                if (
+                    load_mode == "gpu_fetch"
+                    or decodes_on_device != gpu_fetch_delta
+                    or (gpu_fetch_delta and transport.compression is not None)
+                ):
+                    raise ValueError(
+                        'Delta weight sync requires model_state_dict_load_mode="cpu_prefetch" '
+                        'with the codec\'s CPU decoder, or "gpu_fetch_delta" with '
+                        "record_codec=SparseXorRecordCodec.Config(decoder="
+                        "DeviceSparseXorDecoder.Config()) and compression=None."
+                    )
+            elif load_mode == "gpu_fetch_delta":
                 raise ValueError(
-                    'Delta weight sync requires model_state_dict_load_mode="cpu_prefetch".'
+                    'model_state_dict_load_mode="gpu_fetch_delta" requires '
+                    "ModelStateDictDeltaTransport."
                 )
             if (
                 self.trainer.dist_moe_runtime is not None
